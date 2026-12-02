@@ -48,7 +48,7 @@ IMGUI_SRC := $(IMGUI_DIR)/imgui.cpp $(IMGUI_DIR)/imgui_draw.cpp $(IMGUI_DIR)/img
              $(IMGUI_DIR)/imgui_widgets.cpp $(IMGUI_DIR)/backends/imgui_impl_sdl2.cpp \
              $(IMGUI_DIR)/backends/imgui_impl_sdlrenderer2.cpp
 UI_SRC    := ui/window_effects.cc ui/display_window.cc ui/twin_view.cc ui/fold_view.cc ui/png_decode.cc
-UI_HDR    := ui/theme.h ui/icons.h ui/window_effects.h ui/display_window.h ui/twin_view.h ui/fold_view.h ui/png_decode.h
+UI_HDR    := ui/theme.h ui/icons.h ui/window_effects.h ui/display_window.h ui/mirror_wheel.h ui/twin_view.h ui/fold_view.h ui/png_decode.h
 
 GUI_LIBS  := $(LIBS)
 ifneq ($(wildcard $(FFMPEG_DIR)/libswscale/libswscale.a),)

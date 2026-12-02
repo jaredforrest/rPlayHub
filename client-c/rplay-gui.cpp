@@ -31,6 +31,7 @@ extern "C" {
 #include "ui/icons.h"
 #include "ui/window_effects.h"
 #include "ui/display_window.h"
+#include "ui/mirror_wheel.h"
 #include "ui/twin_view.h"
 #include "ui/fold_view.h"
 #include "ui/png_decode.h"
@@ -1744,6 +1745,7 @@ static void toggle_popout_window()
     int w = 380, h = 820;
     if (g_vtex_w > 0 && g_vtex_h > 0) {
         float aspect = (float)g_vtex_w / (float)g_vtex_h;
+        if (g_rotation & 1) aspect = 1.0f / aspect;
         w = (int)std::lround(370.0f * g_scale);
         h = rplayhub::DisplayWindow::bareHeightForWidth(w, aspect);
     }
@@ -2945,9 +2947,10 @@ static void render_live_mirror(ImVec2 origin, ImVec2 size)
         if (std::fabs(wy) > 0.05f) {
             float fx = 0.5f, fy = 0.5f;
             map_mirror_touch(ImGui::GetIO().MousePos, ImVec2(px, py), ImVec2(target_w, target_h), fx, fy);
-            float dy = (wy > 0.0f) ? 0.24f : -0.24f;
-            float fy1 = std::clamp(fy + dy, 0.05f, 0.95f);
-            api_async("swipe", {{"fx0", fx}, {"fy0", fy}, {"fx1", fx}, {"fy1", fy1}, {"duration_ms", 180}});
+            const auto swipe = rplayhub::mirrorWheelSwipe(fx, wy);
+            api_async("swipe", {{"fx0", swipe.fx0}, {"fy0", swipe.fy0},
+                                {"fx1", swipe.fx1}, {"fy1", swipe.fy1},
+                                {"duration_ms", swipe.duration_ms}});
         }
     }
 }
@@ -4537,8 +4540,8 @@ int main(int argc, char **argv)
         static float pop_fx0 = 0.0f, pop_fy0 = 0.0f;
         static uint64_t pop_t0 = 0;
         g_popout_session.on_touch = [](int x, int y, int action, int32_t) {
-            float dw = (float)std::max(1, g_vtex_w);
-            float dh = (float)std::max(1, g_vtex_h);
+            float dw = (float)std::max(1, g_live_w);
+            float dh = (float)std::max(1, g_live_h);
             float fx = std::clamp(x / dw, 0.0f, 1.0f);
             float fy = std::clamp(y / dh, 0.0f, 1.0f);
             if (action == rplayhub::MotionAction::DOWN) {
@@ -4550,12 +4553,13 @@ int main(int argc, char **argv)
                 else api_async("swipe", {{"fx0", pop_fx0}, {"fy0", pop_fy0}, {"fx1", fx}, {"fy1", fy}, {"duration_ms", dur}});
             }
         };
-        g_popout_session.on_scroll = [](int x, int y, float, float wy, int32_t) {
+        g_popout_session.on_scroll = [](int x, int, float, float wy, int32_t) {
             if (std::fabs(wy) < 0.05f) return;
-            float fx = std::clamp((float)x / (float)std::max(1, g_vtex_w), 0.0f, 1.0f);
-            float fy = std::clamp((float)y / (float)std::max(1, g_vtex_h), 0.0f, 1.0f);
-            float fy1 = std::clamp(fy + (wy > 0.0f ? 0.22f : -0.22f), 0.05f, 0.95f);
-            api_async("swipe", {{"fx0", fx}, {"fy0", fy}, {"fx1", fx}, {"fy1", fy1}, {"duration_ms", 180}});
+            float fx = std::clamp((float)x / (float)std::max(1, g_live_w), 0.0f, 1.0f);
+            const auto swipe = rplayhub::mirrorWheelSwipe(fx, wy);
+            api_async("swipe", {{"fx0", swipe.fx0}, {"fy0", swipe.fy0},
+                                {"fx1", swipe.fx1}, {"fy1", swipe.fy1},
+                                {"duration_ms", swipe.duration_ms}});
         };
         g_popout_session.on_key = [](int key) {
             if (key == rplayhub::AndroidKey::HOME || key == rplayhub::AndroidKey::BACK) {
@@ -4645,6 +4649,10 @@ int main(int argc, char **argv)
             if (g_popout_win->closeRequested()) {
                 g_popout_win.reset();
             } else {
+                // Rotation controls can change without a newly decoded frame. Keep
+                // the pop-out's orientation and window geometry in step immediately.
+                g_popout_frame.displayOrientation = g_rotation;
+                g_popout_frame.displayOrientationCorrection = g_rotation;
                 g_popout_win->render(g_popout_frame);
             }
         }
