@@ -20,6 +20,14 @@
 static void *g_conn;             /* the idevice_connection_t */
 static struct netif g_netif;
 
+/* The Linux tunnel cannot be reused after EOF. Let the service supervisor start
+ * a fresh session instead of leaving the API alive with a dead packet reader. */
+static void tunnel_failed(const char *reason)
+{
+    fprintf(stderr, "  usernet tunnel lost: %s; exiting for reconnect\n", reason);
+    _Exit(EXIT_FAILURE);
+}
+
 /* Outbound queue between the tcpip thread and the tunnel. imd_conn_send blocks on the tunnel's
  * kernel socket, and while the device floods video at us its reads of our direction lag -- a
  * blocking write here therefore stalls the whole tcpip thread, and inbound packets are dropped at
@@ -43,7 +51,8 @@ static void *writer_thread(void *arg)
         uint16_t len = g_outq[g_outq_head % OUTQ_SLOTS].len;
         g_outq_head++;
         pthread_mutex_unlock(&g_outq_mu);
-        imd_conn_send(g_conn, buf, len);   /* a failed send surfaces as reader EOF; nothing to do here */
+        if (imd_conn_send(g_conn, buf, len) != 0)
+            tunnel_failed("write failed");
         g_outq_written++;
         free(buf);
     }
@@ -134,7 +143,9 @@ static void *reader_thread(void *arg)
             size_t left = plen;
             drop_nopbuf++;
             while (left) { size_t c = left < sizeof skip ? left : sizeof skip;
-                           if (imd_conn_recv(g_conn, skip, c) != 0) return NULL; left -= c; }
+                           if (imd_conn_recv(g_conn, skip, c) != 0)
+                               tunnel_failed("read failed while discarding payload");
+                           left -= c; }
             continue;
         }
         memcpy(p->payload, hdr, 40);
@@ -169,6 +180,7 @@ static void *reader_thread(void *arg)
             pbuf_free(p);
         }
     }
+    tunnel_failed("read ended");
     return NULL;
 }
 
