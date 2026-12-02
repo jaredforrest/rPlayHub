@@ -489,6 +489,51 @@ static void api_async(const std::string &method, const json &params,
     }).detach();
 }
 
+/* TextInput events are usually one character each. Preserve their order:
+ * api_async's independent threads may reach the engine in a different order. */
+static std::mutex g_keyboard_queue_mu;
+static std::deque<std::pair<std::string, json>> g_keyboard_queue;
+static bool g_keyboard_worker_running = false;
+
+static void api_keyboard_async(const std::string& method, const json& params)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_keyboard_queue_mu);
+        if (g_keyboard_queue.size() >= 256) {
+            show_toast("Typing queue is full; input was not sent", 6000);
+            return;
+        }
+        g_keyboard_queue.emplace_back(method, params);
+        if (g_keyboard_worker_running) return;
+        g_keyboard_worker_running = true;
+    }
+    std::thread([]() {
+        for (;;) {
+            std::pair<std::string, json> item;
+            {
+                std::lock_guard<std::mutex> lock(g_keyboard_queue_mu);
+                if (g_keyboard_queue.empty()) {
+                    g_keyboard_worker_running = false;
+                    return;
+                }
+                item = std::move(g_keyboard_queue.front());
+                g_keyboard_queue.pop_front();
+            }
+            json result = api_call(item.first, item.second, 30);
+            if (!result.value("ok", false)) {
+                const std::string detail = json_err_str(result, "unknown");
+                {
+                    std::lock_guard<std::mutex> lock(g_keyboard_queue_mu);
+                    g_keyboard_queue.clear();
+                    g_keyboard_worker_running = false;
+                }
+                post_to_ui([detail]() { show_toast("Keyboard input unavailable: " + detail, 6000); });
+                return;
+            }
+        }
+    }).detach();
+}
+
 /* =========================================================================
  * 4. Base64 decode & file helpers
  * ========================================================================= */
@@ -1786,6 +1831,7 @@ static void toggle_popout_window()
         }
     };
     g_popout_win->setChrome(chrome);
+    SDL_StartTextInput();
     g_view_screen = true;
 }
 
@@ -4564,7 +4610,12 @@ int main(int argc, char **argv)
         g_popout_session.on_key = [](int key) {
             if (key == rplayhub::AndroidKey::HOME || key == rplayhub::AndroidKey::BACK) {
                 api_async("press_button", {{"button", "home"}});
+            } else {
+                api_keyboard_async("keyboard_key", {{"key", key}});
             }
+        };
+        g_popout_session.on_text = [](const std::string& value) {
+            if (!value.empty()) api_keyboard_async("type_text", {{"text", value}});
         };
     }
 

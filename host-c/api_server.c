@@ -197,6 +197,16 @@ typedef struct {
     uint8_t *raw;
 } svc_conn;
 
+/* Keep one virtual keyboard registration for this mirror session. SDL text
+ * events arrive character by character; re-registering for each event would
+ * create transient keyboard surfaces and repeatedly hide the iOS keyboard. */
+static pthread_mutex_t keyboard_lock = PTHREAD_MUTEX_INITIALIZER;
+static svc_conn keyboard_conn;
+static bool keyboard_ready;
+static char keyboard_addr[128];
+static long keyboard_port;
+static uint64_t keyboard_surface;
+
 /* Buffers are per connection, not shared: each client runs on its own thread, so a single static
  * reassembly buffer would let two concurrent calls scribble over each other's replies. */
 static int svc_open(svc_conn *c, const char *addr, long port)
@@ -386,6 +396,18 @@ static void method_screenshot(int fd, long id)
 #define TS_REPORT_ID      0x09
 #define TS_STATE_CONTACT  0xC2
 #define TS_STATE_RELEASE  0x02
+#define HID_KEYBOARD_SURFACE 0x100002001ULL
+
+/* Captured macOS Universal Control keyboard descriptor. The reports use the
+ * captured 240-bit bitmap format, not the descriptor's six-key array shape. */
+static const uint8_t keyboard_descriptor[] = {
+    0x05,0x01,0x09,0x06,0xa1,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,
+    0x15,0x00,0x25,0x01,0x95,0x08,0x75,0x01,0x81,0x02,0x95,0x01,
+    0x75,0x08,0x81,0x01,0x05,0x07,0x19,0x00,0x29,0xff,0x15,0x00,
+    0x26,0xff,0x00,0x95,0x06,0x75,0x08,0x81,0x00,0x05,0x08,0x19,
+    0x01,0x29,0x05,0x15,0x00,0x25,0x01,0x95,0x05,0x75,0x01,0x91,
+    0x02,0x95,0x01,0x75,0x03,0x91,0x01,0xc0
+};
 
 /* The 58-byte mainTouchscreen report. x and y are normalised across the screen as UInt16, so the
  * caller never needs the device's pixel dimensions. */
@@ -403,7 +425,8 @@ static void touch_report(uint8_t out[58], uint8_t state, uint16_t x, uint16_t y)
     for (int i = 0; i < 6; i++) out[44 + i] = (uint8_t)(stamp >> (8 * i));
 }
 
-static int hid_send(rp_rxpc_session *s, const uint8_t report[58])
+static int hid_send_report(rp_rxpc_session *s, uint64_t surface,
+                           const uint8_t *report, size_t report_size)
 {
     uint8_t body[512];
     rp_xpc_writer w;
@@ -416,8 +439,8 @@ static int hid_send(rp_rxpc_session *s, const uint8_t report[58])
     rp_xpc_key(&w, "send");
     rp_xpc_dict_begin(&w);
     rp_xpc_key(&w, "_0");
-    rp_xpc_data(&w, report, 58);
-    rp_xpc_set_uint64(&w, "_1", HID_MAIN_SURFACE);
+    rp_xpc_data(&w, report, report_size);
+    rp_xpc_set_uint64(&w, "_1", surface);
     rp_xpc_dict_end(&w);
     rp_xpc_dict_end(&w);
     rp_xpc_dict_end(&w);
@@ -425,6 +448,229 @@ static int hid_send(rp_rxpc_session *s, const uint8_t report[58])
     /* Fire and forget: touch is a stream of samples and waiting for a reply on each one would
      * pace the gesture to the round-trip time. */
     return rp_rxpc_send(s, body, w.len, 0);
+}
+
+static int hid_send(rp_rxpc_session *s, const uint8_t report[58])
+{
+    return hid_send_report(s, HID_MAIN_SURFACE, report, 58);
+}
+
+/* Register the virtual keyboard on this HID connection. The nested Swift
+ * Codable storage block and integer signedness match the captured Mac request.
+ * Do not send keys when registration fails or the media stream is absent. */
+static int hid_create_keyboard(rp_rxpc_session *s, uint64_t *surface)
+{
+    uint8_t body[2048];
+    rp_xpc_writer w;
+    rp_xpc_writer_init(&w, body, sizeof body);
+    rp_xpc_dict_begin(&w);
+      rp_xpc_set_string(&w, "featureIdentifier", HID_FEATURE);
+      rp_xpc_set_string(&w, "messageType", "Request");
+      rp_xpc_key(&w, "payload"); rp_xpc_dict_begin(&w);
+        rp_xpc_key(&w, "createService"); rp_xpc_dict_begin(&w);
+          rp_xpc_key(&w, "_0"); rp_xpc_dict_begin(&w);
+            rp_xpc_key(&w, "DeviceUsagePairs"); rp_xpc_array_begin(&w);
+              rp_xpc_dict_begin(&w);
+                rp_xpc_set_int64(&w, "DeviceUsage", 6);
+                rp_xpc_set_int64(&w, "DeviceUsagePage", 1);
+              rp_xpc_dict_end(&w);
+            rp_xpc_array_end(&w);
+            rp_xpc_set_uint64(&w, "PrimaryUsage", 6);
+            rp_xpc_set_uint64(&w, "PrimaryUsagePage", 1);
+            rp_xpc_set_string(&w, "Product", "Lumen virtual keyboard");
+            rp_xpc_set_int64(&w, "ProductID", 0x0250);
+            rp_xpc_set_int64(&w, "VendorID", 0x05ac);
+            rp_xpc_set_uint64(&w, "_ServiceID", HID_KEYBOARD_SURFACE);
+            rp_xpc_key(&w, "_CoreDevice_codablePropertyStorage"); rp_xpc_dict_begin(&w);
+              rp_xpc_key(&w, "Manufacturer"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_string(&w, "string", "Lumen"); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "Product"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_string(&w, "string", "Lumen virtual keyboard"); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "ProductID"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_int64(&w, "int", 0x0250); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "VendorID"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_int64(&w, "int", 0x05ac); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "PrimaryUsage"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_int64(&w, "int", 6); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "PrimaryUsagePage"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_int64(&w, "int", 1); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "DeviceUsagePairs"); rp_xpc_dict_begin(&w);
+                rp_xpc_key(&w, "array"); rp_xpc_array_begin(&w);
+                  rp_xpc_dict_begin(&w);
+                    rp_xpc_key(&w, "dictionary"); rp_xpc_dict_begin(&w);
+                      rp_xpc_key(&w, "DeviceUsage"); rp_xpc_dict_begin(&w);
+                        rp_xpc_set_int64(&w, "int", 6); rp_xpc_dict_end(&w);
+                      rp_xpc_key(&w, "DeviceUsagePage"); rp_xpc_dict_begin(&w);
+                        rp_xpc_set_int64(&w, "int", 1); rp_xpc_dict_end(&w);
+                    rp_xpc_dict_end(&w);
+                  rp_xpc_dict_end(&w);
+                rp_xpc_array_end(&w); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "Transport"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_string(&w, "string", "USB"); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "ReportDescriptor"); rp_xpc_dict_begin(&w);
+                rp_xpc_key(&w, "data");
+                rp_xpc_data(&w, keyboard_descriptor, sizeof keyboard_descriptor);
+                rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "UniversalControlVirtualService"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_bool(&w, "bool", true); rp_xpc_dict_end(&w);
+              rp_xpc_key(&w, "_ServiceID"); rp_xpc_dict_begin(&w);
+                rp_xpc_set_uint64(&w, "uint", HID_KEYBOARD_SURFACE); rp_xpc_dict_end(&w);
+            rp_xpc_dict_end(&w);
+          rp_xpc_dict_end(&w);
+        rp_xpc_dict_end(&w);
+      rp_xpc_dict_end(&w);
+    rp_xpc_dict_end(&w);
+    if (w.overflow || rp_rxpc_send(s, body, w.len, 1) != 0) return -1;
+    rp_xpc_obj response, error, returned;
+    if (rp_rxpc_recv(s, &response) != 0) return -1;
+    if (rp_xpc_dict_get(&response, "CoreDevice.error", &error) == 0) return -1;
+    *surface = HID_KEYBOARD_SURFACE;
+    if (rp_xpc_dict_get(&response, "serviceID", &returned) == 0 &&
+        rp_xpc_get_uint64(&returned, surface) != 0) return -1;
+    return 0;
+}
+
+/* Caller holds keyboard_lock. A failed send invalidates this connection;
+ * subsequent input opens a fresh service and registers a new surface. */
+static int keyboard_acquire(const api_session *sess)
+{
+    if (keyboard_ready && (keyboard_port != sess->hid_port ||
+                           strcmp(keyboard_addr, sess->tunnel_addr) != 0)) {
+        svc_close(&keyboard_conn);
+        keyboard_ready = false;
+    }
+    if (keyboard_ready) return 0;
+    if (svc_open(&keyboard_conn, sess->tunnel_addr, sess->hid_port) != 0) return -1;
+    if (hid_create_keyboard(&keyboard_conn.s, &keyboard_surface) != 0) {
+        svc_close(&keyboard_conn);
+        return -1;
+    }
+    snprintf(keyboard_addr, sizeof keyboard_addr, "%s", sess->tunnel_addr);
+    keyboard_port = sess->hid_port;
+    keyboard_ready = true;
+    return 0;
+}
+
+static void keyboard_invalidate(void)
+{
+    if (keyboard_ready) svc_close(&keyboard_conn);
+    keyboard_ready = false;
+}
+
+static void keyboard_report(uint8_t out[39], int usage, bool shift)
+{
+    memset(out, 0, 39);
+    out[0] = 0x01;
+    if (usage >= 0 && usage < 240) out[1 + usage / 8] |= (uint8_t)(1u << (usage % 8));
+    if (shift) out[1 + 0xe1 / 8] |= (uint8_t)(1u << (0xe1 % 8));
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t stamp = ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec)
+                     & ((1ULL << 48) - 1);
+    for (int i = 0; i < 6; i++) out[31 + i] = (uint8_t)(stamp >> (8 * i));
+}
+
+/* Initial US-layout subset. Reject unsupported text before emitting any key;
+ * the clipboard handles Unicode separately and must not be corrupted here. */
+static int keyboard_usage(unsigned char ch, bool *shift)
+{
+    *shift = false;
+    if (ch >= 'a' && ch <= 'z') return 4 + ch - 'a';
+    if (ch >= 'A' && ch <= 'Z') { *shift = true; return 4 + ch - 'A'; }
+    if (ch >= '1' && ch <= '9') return 0x1e + ch - '1';
+    if (ch == '0') return 0x27;
+    if (ch == '\n' || ch == '\r') return 0x28;
+    if (ch == '\t') return 0x2b;
+    if (ch == ' ') return 0x2c;
+    const char *plain = "-=[]\\;',./`";
+    const char *shifted = "_+{}|:\"<>?~";
+    const int usages[] = {0x2d,0x2e,0x2f,0x30,0x31,0x33,0x34,0x36,0x37,0x38,0x35};
+    for (size_t i = 0; i < sizeof usages / sizeof usages[0]; i++) {
+        if (ch == (unsigned char)plain[i]) return usages[i];
+        if (ch == (unsigned char)shifted[i]) { *shift = true; return usages[i]; }
+    }
+    const char *digit_shift = "!@#$%^&*()";
+    for (int i = 0; i < 10; i++) if (ch == (unsigned char)digit_shift[i]) {
+        *shift = true; return i == 9 ? 0x27 : 0x1e + i;
+    }
+    return -1;
+}
+
+static int keyboard_press(rp_rxpc_session *s, uint64_t surface, int usage, bool shift)
+{
+    uint8_t report[39];
+    keyboard_report(report, usage, shift);
+    if (hid_send_report(s, surface, report, sizeof report) != 0) return -1;
+    struct timespec pause = {0, 8 * 1000000L};
+    nanosleep(&pause, NULL);
+    keyboard_report(report, -1, false);
+    return hid_send_report(s, surface, report, sizeof report);
+}
+
+static void method_type_text(int fd, long id, const char *line)
+{
+    const api_session *sess = g_session;
+    if (!sess->hid_port || !g_media) {
+        reply_error(fd, id, "unavailable", "keyboard requires an active mirror stream");
+        return;
+    }
+    char input[8192];
+    if (json_string_field(line, "text", input, sizeof input) != 0 || strstr(line, "\\u")) {
+        reply_error(fd, id, "bad_request", "text must be at most 256 US-layout characters");
+        return;
+    }
+    if (strlen(input) > 256) {
+        reply_error(fd, id, "bad_request", "text must be at most 256 US-layout characters");
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)input; *p; p++) {
+        bool shift;
+        if (keyboard_usage(*p, &shift) < 0) {
+            reply_error(fd, id, "unsupported_text", "this keyboard path accepts US-layout ASCII only");
+            return;
+        }
+    }
+    pthread_mutex_lock(&keyboard_lock);
+    int ok = keyboard_acquire(sess) == 0;
+    for (const unsigned char *p = (const unsigned char *)input; ok && *p; p++) {
+        bool shift;
+        int usage = keyboard_usage(*p, &shift);
+        ok = keyboard_press(&keyboard_conn.s, keyboard_surface, usage, shift) == 0;
+    }
+    if (!ok) keyboard_invalidate();
+    pthread_mutex_unlock(&keyboard_lock);
+    if (!ok) reply_error(fd, id, "keyboard_failed", "virtual keyboard registration or report failed");
+    else send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{\"characters\":%zu}}", id, strlen(input));
+}
+
+static void method_keyboard_key(int fd, long id, const char *line)
+{
+    const api_session *sess = g_session;
+    if (!sess->hid_port || !g_media) {
+        reply_error(fd, id, "unavailable", "keyboard requires an active mirror stream");
+        return;
+    }
+    int usage;
+    switch (json_number_field(line, "key", -1)) {
+    case 67: usage = 0x2a; break; /* backspace */
+    case 66: usage = 0x28; break; /* enter */
+    case 61: usage = 0x2b; break; /* tab */
+    case 112: usage = 0x4c; break; /* delete */
+    case 19: usage = 0x52; break; /* up */
+    case 20: usage = 0x51; break; /* down */
+    case 21: usage = 0x50; break; /* left */
+    case 22: usage = 0x4f; break; /* right */
+    default:
+        reply_error(fd, id, "unsupported_key", "no HID mapping for this key");
+        return;
+    }
+    pthread_mutex_lock(&keyboard_lock);
+    int ok = keyboard_acquire(sess) == 0 &&
+             keyboard_press(&keyboard_conn.s, keyboard_surface, usage, false) == 0;
+    if (!ok) keyboard_invalidate();
+    pthread_mutex_unlock(&keyboard_lock);
+    if (!ok) reply_error(fd, id, "keyboard_failed", "virtual keyboard registration or report failed");
+    else send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{}}", id);
 }
 
 /* Hardware-style buttons, expressed as the gestures that actually perform them.
@@ -2738,6 +2984,8 @@ static void dispatch(int fd, const char *line)
     if (!strcmp(method, "take_screenshot"))   { method_screenshot(fd, id); return; }
     if (!strcmp(method, "tap"))               { method_touch(fd, id, line, 0); return; }
     if (!strcmp(method, "swipe"))             { method_touch(fd, id, line, 1); return; }
+    if (!strcmp(method, "type_text"))         { method_type_text(fd, id, line); return; }
+    if (!strcmp(method, "keyboard_key"))      { method_keyboard_key(fd, id, line); return; }
 
     /* Named explicitly rather than lumped into one message, so the log says which capability is
      * missing rather than that something is. */

@@ -57,7 +57,7 @@ typedef enum {
 
 /* ------------------------------------------------------------------ writer */
 
-#define RP_XPC_MAX_NESTING 8
+#define RP_XPC_MAX_NESTING 12
 
 typedef struct {
     uint8_t *buf;
